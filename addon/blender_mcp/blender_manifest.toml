@@ -15,5 +15,5 @@ blender_version_min = "4.2.0"
 license = ["SPDX:MIT-0"]
 
 [permissions]
-network = "Bind a localhost TCP server on port 9876 (or an OS-assigned fallback) for the MCP bridge."
-files = "Read and write ~/.claude/mcp.json to register the MCP server entry, and store runtime metadata under the extension's user path."
+network = "Localhost TCP server for the MCP bridge (default port 9876)"
+files = "Read and write ~/.claude/mcp.json to register the MCP entry"
