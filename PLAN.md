@@ -7,11 +7,15 @@
 ## 0. 검증된 배경지식
 
 - **Blender 애드온 언어**: Python 전용 (`bpy` API). 대안 언어 없음 — C/C++ 바인딩은 Blender 본체 수준이며 애드온 레벨에서는 Python이 유일.
-- **임베디드 Python**: Blender 4.2 LTS = Python **3.11.13**. 시스템 파이썬과 분리된 임베디드 인터프리터.
+- **임베디드 Python** (Blender 버전별):
+  - 4.2 LTS = Python 3.11.13
+  - 5.1 = Python 3.13.9 (본 리포 개발/검증 환경, 2026-04-20 확인)
+  - → 애드온 코드는 stdlib only + `from __future__ import annotations` 기반으로 3.11~3.13 모두 호환되도록 유지.
 - **패키징 포맷**:
   - **신규(권장, 4.2+)**: Extensions 플랫폼 — `blender_manifest.toml`로 선언.
   - **구형(legacy, 여전히 동작)**: `bl_info` 딕셔너리를 `__init__.py`에 삽입.
-  - → 본 프로젝트는 **`blender_manifest.toml`** 채택 (4.2 LTS 타깃).
+  - → 본 프로젝트는 **`blender_manifest.toml`** 채택. `blender_version_min = "4.2.0"`을 하한으로 두고 5.x에서 실제 검증.
+  - **validator 제약**: `[permissions]` 값은 한 항목당 **최대 64자**. 초과 시 `blender --command extension validate` 실패 (5.1에서 확인).
 - **생명주기**:
   - `register()` / `unregister()` — 애드온 enable/disable 시 호출.
   - **종료 시**: 최신 Blender는 `bpy_atexit`로 정상 종료 시 `unregister()` 자동 호출. 단 **크래시 시 미호출**.

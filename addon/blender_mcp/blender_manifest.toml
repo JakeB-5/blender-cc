@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+
+id = "blender_mcp"
+version = "0.0.1"
+name = "Blender MCP Bridge"
+tagline = "Expose Blender to Claude Code via MCP"
+maintainer = "blender-mcp <noreply@example.com>"
+type = "add-on"
+
+website = "https://github.com/local/blender-mcp"
+tags = ["Development"]
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:MIT-0"]
+
+[permissions]
+network = "Localhost TCP server for the MCP bridge (default port 9876)"
+files = "Read and write ~/.claude/mcp.json to register the MCP entry"
