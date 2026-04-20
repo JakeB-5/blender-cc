@@ -22,6 +22,19 @@ except ImportError:
 
 _PACKAGE = "blender_mcp"
 _FILENAME = "runtime.json"
+_resolved_package: str | None = None
+
+
+def configure(package: str) -> None:
+    """Set the extension module path used by ``bpy.utils.extension_path_user``.
+
+    The addon's ``register()`` must call this with ``__package__`` before any
+    read/write so the Extensions platform resolves to the correct per-user
+    directory (e.g. ``bl_ext.user_default.blender_mcp`` rather than the short
+    ``blender_mcp`` form, which Blender rejects with "does not name an extension").
+    """
+    global _resolved_package
+    _resolved_package = package
 
 
 def _resolve_path() -> Path:
@@ -29,7 +42,17 @@ def _resolve_path() -> Path:
     if override:
         return Path(override) / _FILENAME
     if _BPY_AVAILABLE:
-        return Path(bpy.utils.extension_path_user(_PACKAGE, path=_FILENAME, create=True))
+        pkg = _resolved_package or _PACKAGE
+        try:
+            # Important: extension_path_user treats `path` as a subpath to create
+            # as a directory when create=True, so passing the filename here would
+            # leave a directory named "runtime.json" behind. Resolve only the
+            # extension dir and append the filename ourselves.
+            ext_dir = Path(bpy.utils.extension_path_user(pkg, path="", create=True))
+            return ext_dir / _FILENAME
+        except (RuntimeError, ValueError, TypeError):
+            # Fall through — unknown extension id or API drift; use tempdir fallback.
+            pass
     return Path(tempfile.gettempdir()) / f"blender_mcp_{_FILENAME}"
 
 

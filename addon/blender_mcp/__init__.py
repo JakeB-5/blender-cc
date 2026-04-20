@@ -94,6 +94,12 @@ def register() -> None:
     """Blender calls this on enable."""
     global _server_instance, _injected_config, _atexit_registered, _timer_callback
 
+    # Must precede any runtime_state call: under the Extensions platform
+    # __package__ resolves to something like "bl_ext.user_default.blender_mcp",
+    # which is the form bpy.utils.extension_path_user expects.
+    if __package__:
+        runtime_state.configure(__package__)
+
     if _BPY_AVAILABLE and BlenderMCPPreferences is not None:
         try:
             bpy.utils.register_class(BlenderMCPPreferences)
