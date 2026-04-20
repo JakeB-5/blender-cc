@@ -1,23 +1,25 @@
 """MCP stdio server that proxies tool calls to the Blender socket bridge.
 
-Phase 2 scope:
-  * connect the bridge (required for every mode)
-  * ``--smoke`` performs 10 ping round-trips without touching the mcp SDK
-  * default mode runs the official mcp SDK stdio server exposing a ``ping`` tool
+Connects a bridge to the Blender-side socket server and exposes the v1 tool
+surface (list_objects, get_object, create_primitive, create_vertex,
+transform_object, select_object, delete_object, execute_python) via the
+official ``mcp`` SDK's stdio transport.
 
-Richer tool surface (create_primitive, transform_object, …) lands in Phase 4
-once Phase 3 has wired up bpy handlers on the addon side.
+``--smoke`` runs 10 ping round-trips without importing the mcp SDK and is
+used by ``scripts/verify_phase2.sh``.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 from typing import Any
 
 from mcp_server.bridge import Bridge, BridgeError
+from mcp_server import tools as tools_module
 
 
 log = logging.getLogger("mcp_server.main")
@@ -31,25 +33,23 @@ async def _run_stdio_server(bridge: Bridge) -> None:
 
     server: Server = Server("blender-mcp")
 
+    tool_defs = tools_module.build_tools()
+    tool_names = {t["name"] for t in tool_defs}
+
     @server.list_tools()
     async def list_tools() -> list[Tool]:
-        return [
-            Tool(
-                name="ping",
-                description="Round-trip health check against the Blender bridge.",
-                inputSchema={"type": "object", "properties": {}, "additionalProperties": True},
-            ),
-        ]
+        return [Tool(**t) for t in tool_defs]
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
-        if name != "ping":
+        if name not in tool_names:
             return [TextContent(type="text", text=f"unknown tool: {name}")]
         try:
-            result = bridge.call("ping", arguments)
+            result = bridge.call(name, arguments or {})
         except BridgeError as exc:
             return [TextContent(type="text", text=f"bridge error: {exc}")]
-        return [TextContent(type="text", text=str(result))]
+        text = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+        return [TextContent(type="text", text=text)]
 
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())

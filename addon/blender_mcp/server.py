@@ -1,21 +1,27 @@
-"""Blender-side socket server (Phase 2 skeleton).
+"""Blender-side socket server with optional main-thread dispatch.
 
-Accepts Content-Length framed JSON-RPC messages and dispatches them to a
-handler registry. bpy is imported best-effort so the module can be smoke
-tested without Blender (`--headless`). Phase 3 layers the main-thread
-dispatch queue and real bpy handlers on top of this.
+Two execution modes:
+
+* ``main_thread_mode = False`` (default) — every handler runs synchronously on
+  the receiving thread. Suitable for ``--headless`` smoke tests where the
+  handlers are pure stdlib.
+* ``main_thread_mode = True`` — receiving thread enqueues work; the Blender
+  main thread drains via ``drain_dispatch_queue`` (registered as a
+  ``bpy.app.timers`` callback by the addon). Required for any bpy handler.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import queue
 import signal
 import socket
 import socketserver
 import sys
 import threading
 import time
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from typing import Any, Callable
 
 try:
@@ -36,11 +42,24 @@ def register_handler(name: str, fn: Handler) -> None:
     _HANDLERS[name] = fn
 
 
+def registered_handlers() -> list[str]:
+    return sorted(_HANDLERS)
+
+
 def _ping(params: dict[str, Any]) -> dict[str, Any]:
     return {"pong": True, "echo": params}
 
 
 register_handler("ping", _ping)
+
+
+class _DispatchItem:
+    __slots__ = ("method", "params", "future")
+
+    def __init__(self, method: str, params: dict[str, Any], future: Future) -> None:
+        self.method = method
+        self.params = params
+        self.future = future
 
 
 class _RequestHandler(socketserver.BaseRequestHandler):
@@ -69,32 +88,41 @@ class _RequestHandler(socketserver.BaseRequestHandler):
                     return
                 if msg is None:
                     break
-                reply = _dispatch(msg)
+                reply = _dispatch(server, msg)
                 if reply is not None:
                     if not _safe_send(sock, reply):
                         return
 
 
-def _dispatch(msg: dict[str, Any]) -> dict[str, Any] | None:
+def _dispatch(server: "MCPTCPServer", msg: dict[str, Any]) -> dict[str, Any] | None:
     req_id = msg.get("id")
     method = msg.get("method")
     if not isinstance(method, str):
         return protocol.error_response(req_id, protocol.INVALID_REQUEST, "missing 'method'")
 
-    handler = _HANDLERS.get(method)
-    if handler is None:
+    if method not in _HANDLERS:
         return protocol.error_response(req_id, protocol.METHOD_NOT_FOUND, f"unknown method: {method}")
 
     params = msg.get("params") or {}
+
     try:
-        result = handler(params)
+        if server.main_thread_mode:
+            fut: Future = Future()
+            server.dispatch_queue.put(_DispatchItem(method, params, fut))
+            result = fut.result(timeout=server.request_timeout)
+        else:
+            result = _HANDLERS[method](params)
+    except PermissionError as exc:
+        return protocol.error_response(req_id, protocol.APP_FORBIDDEN, str(exc))
+    except FutureTimeout:
+        return protocol.error_response(req_id, protocol.APP_TIMEOUT, "main-thread dispatch timed out")
     except Exception as exc:
         return protocol.error_response(
             req_id, protocol.APP_BPY_ERROR, f"{type(exc).__name__}: {exc}"
         )
 
     if req_id is None:
-        return None  # notification
+        return None
     return protocol.success_response(req_id, result)
 
 
@@ -113,15 +141,51 @@ class MCPTCPServer(socketserver.ThreadingTCPServer):
     def __init__(self, address: tuple[str, int]) -> None:
         super().__init__(address, _RequestHandler)
         self.stop_event = threading.Event()
+        self.dispatch_queue: queue.Queue[_DispatchItem] = queue.Queue()
+        self.main_thread_mode: bool = False
+        self.request_timeout: float = 30.0
 
     def shutdown(self) -> None:
         self.stop_event.set()
         super().shutdown()
+        # wake any waiter blocked on a dispatch Future
+        while True:
+            try:
+                item = self.dispatch_queue.get_nowait()
+            except queue.Empty:
+                break
+            if not item.future.done():
+                item.future.set_exception(RuntimeError("server shutting down"))
+
+
+def drain_dispatch_queue(server: MCPTCPServer) -> float:
+    """Pop + execute every pending dispatch item.
+
+    Must be called from the Blender main thread. Safe to register with
+    ``bpy.app.timers.register(..., persistent=True)``; the return value is the
+    next-tick delay in seconds.
+    """
+    while True:
+        try:
+            item = server.dispatch_queue.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            handler = _HANDLERS.get(item.method)
+            if handler is None:
+                item.future.set_exception(KeyError(item.method))
+            else:
+                item.future.set_result(handler(item.params))
+        except BaseException as exc:  # propagate everything to the waiter
+            item.future.set_exception(exc)
+    return 0.01
 
 
 def serve(host: str = "127.0.0.1", port: int = 9876) -> MCPTCPServer:
     server = MCPTCPServer((host, port))
-    thread = threading.Thread(target=server.serve_forever, daemon=True, name="blender-mcp-server")
+    thread = threading.Thread(
+        target=server.serve_forever, daemon=True, name="blender-mcp-server"
+    )
     thread.start()
     return server
 

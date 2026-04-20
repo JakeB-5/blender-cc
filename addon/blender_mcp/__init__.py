@@ -7,6 +7,13 @@ import logging
 import os
 import socket as _socket
 import time
+from typing import Callable
+
+try:
+    import bpy  # type: ignore
+    _BPY_AVAILABLE = True
+except ImportError:
+    _BPY_AVAILABLE = False
 
 from . import handlers  # noqa: F401 — import registers the handler table
 from . import mcp_config
@@ -22,6 +29,31 @@ _SERVER_NAME = "blender-mcp"
 _server_instance: server.MCPTCPServer | None = None
 _injected_config: bool = False
 _atexit_registered: bool = False
+_timer_callback: Callable[[], float] | None = None
+
+
+if _BPY_AVAILABLE:
+    class BlenderMCPPreferences(bpy.types.AddonPreferences):
+        bl_idname = __package__
+
+        allow_execute_python: bpy.props.BoolProperty(  # type: ignore[valid-type]
+            name="Allow execute_python",
+            description=(
+                "Enable the execute_python MCP tool. Also requires the "
+                "BLENDER_MCP_ALLOW_EXEC=1 environment variable."
+            ),
+            default=False,
+        )
+
+        def draw(self, context: object) -> None:
+            layout = self.layout
+            layout.prop(self, "allow_execute_python")
+            layout.label(
+                text="execute_python also requires BLENDER_MCP_ALLOW_EXEC=1",
+                icon="ERROR",
+            )
+else:
+    BlenderMCPPreferences = None  # type: ignore[assignment]
 
 
 def _mcp_entry(port: int) -> dict[str, object]:
@@ -42,7 +74,6 @@ def _is_default_port_free() -> bool:
 
 
 def _preflight_stale_recovery() -> None:
-    """Clean up state left by a crashed prior run before starting fresh."""
     state = runtime_state.read()
     if state is None:
         return
@@ -53,7 +84,6 @@ def _preflight_stale_recovery() -> None:
         )
     log.warning("removing stale runtime.json (pid=%s not alive)", pid)
     runtime_state.remove()
-    # also sweep the mcp.json entry — if the prior run didn't unregister()
     try:
         mcp_config.remove(_SERVER_NAME)
     except Exception as exc:
@@ -61,8 +91,15 @@ def _preflight_stale_recovery() -> None:
 
 
 def register() -> None:
-    """Blender calls this on enable. Starts the socket server and injects MCP config."""
-    global _server_instance, _injected_config, _atexit_registered
+    """Blender calls this on enable."""
+    global _server_instance, _injected_config, _atexit_registered, _timer_callback
+
+    if _BPY_AVAILABLE and BlenderMCPPreferences is not None:
+        try:
+            bpy.utils.register_class(BlenderMCPPreferences)
+        except ValueError:
+            # already registered (double-enable); ignore
+            pass
 
     _preflight_stale_recovery()
 
@@ -73,9 +110,14 @@ def register() -> None:
         log.warning("fixed port %d failed (%s); falling back to OS-assigned", port_to_try, exc)
         srv = server.serve(host="127.0.0.1", port=0)
 
+    srv.main_thread_mode = _BPY_AVAILABLE
     _server_instance = srv
-    port = srv.server_address[1]
 
+    if _BPY_AVAILABLE:
+        _timer_callback = lambda: server.drain_dispatch_queue(srv)  # noqa: E731
+        bpy.app.timers.register(_timer_callback, first_interval=0.01, persistent=True)
+
+    port = srv.server_address[1]
     runtime_state.write(pid=os.getpid(), port=port, started_at=time.time())
     mcp_config.inject(_SERVER_NAME, _mcp_entry(port))
     _injected_config = True
@@ -84,7 +126,6 @@ def register() -> None:
         atexit.register(_shutdown_fallback)
         _atexit_registered = True
 
-    # best-effort housekeeping
     try:
         mcp_config.prune_backups()
     except Exception as exc:
@@ -94,8 +135,16 @@ def register() -> None:
 
 
 def unregister() -> None:
-    """Blender calls this on disable / normal exit. Tears everything down."""
-    global _server_instance, _injected_config, _atexit_registered
+    """Blender calls this on disable / normal exit."""
+    global _server_instance, _injected_config, _atexit_registered, _timer_callback
+
+    if _BPY_AVAILABLE and _timer_callback is not None:
+        try:
+            if bpy.app.timers.is_registered(_timer_callback):
+                bpy.app.timers.unregister(_timer_callback)
+        except Exception as exc:
+            log.warning("timer unregister error: %s", exc)
+        _timer_callback = None
 
     if _server_instance is not None:
         srv = _server_instance
@@ -125,11 +174,17 @@ def unregister() -> None:
         atexit.unregister(_shutdown_fallback)
         _atexit_registered = False
 
+    if _BPY_AVAILABLE and BlenderMCPPreferences is not None:
+        try:
+            bpy.utils.unregister_class(BlenderMCPPreferences)
+        except (RuntimeError, ValueError):
+            # not registered or class already unregistered — ignore
+            pass
+
     log.info("blender_mcp unregistered")
 
 
 def _shutdown_fallback() -> None:
-    """Last-resort cleanup for crash paths where unregister() was skipped."""
     if _server_instance is not None or _injected_config:
         log.warning("atexit fallback: unregister() was not called; cleaning up")
         unregister()
